@@ -67,6 +67,74 @@ ChromeUtils.defineLazyGetter(
   () => ExperimentAPI._rsLoader,
 );
 
+/**
+ * Builds the client context by hand, for Firefox versions without
+ * `ExperimentManager.createRecipeTargetingContext()`.
+ */
+async function getLegacyClientContextValues() {
+  // We need this because Dates come from different JavaScript compartments,
+  // and thus have different Date constructors.
+  // This method works because Date method calls need a [[DateValue]] internal
+  // slot, and only Date objects will have that slot.
+  function isDate(object) {
+    try {
+      Date.prototype.getDate.call(object);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function resolve(object) {
+    if (typeof object === "object" && object !== null) {
+      if (Array.isArray(object)) {
+        return Promise.all(object.map(async (item) => resolve(await item)));
+      }
+
+      if (isDate(object)) {
+        return object;
+      }
+
+      const target = {};
+      const promises = Object.entries(object).map(async ([key, value]) => {
+        try {
+          let resolvedValue = await resolve(await value);
+          return [key, resolvedValue];
+        } catch (error) {
+          console.warn(`Error resolving ${key}: `, error);
+          throw new ExtensionUtils.ExtensionError(String(error));
+        }
+      });
+      for (const { status, value } of await Promise.allSettled(promises)) {
+        if (status === "fulfilled") {
+          const [key, resolvedValue] = value;
+          target[key] = resolvedValue;
+        }
+      }
+      return target;
+    }
+
+    return object;
+  }
+
+  const environment = await resolve(ASRouterTargeting.Environment);
+  const localContext = await resolve(
+    ExperimentManager.createTargetingContext(),
+  );
+
+  return {
+    ...environment,
+    ...localContext,
+    // This code is based on the implementation from:
+    // https://searchfox.org/mozilla-central/source/toolkit/components/messaging-system/targeting/Targeting.sys.mjs#31-64
+    // We are unable to use it directly because it is not exported.
+    version: AppConstants.MOZ_APP_VERSION_DISPLAY,
+    channel: TelemetryEnvironment.currentEnvironment.settings.update.channel,
+    platform: AppConstants.platform,
+    os: ClientEnvironmentBase.os,
+  };
+}
+
 var nimbus = class extends ExtensionAPI {
   getAPI() {
     const { ExtensionError } = ExtensionUtils;
@@ -261,74 +329,21 @@ var nimbus = class extends ExtensionAPI {
           },
 
           async getClientContext() {
-            // We need this because Dates come from different JavaScript compartments,
-            // and thus have different Date constructors.
-            // This method works because Date method calls need a [[DateValue]] internal
-            // slot, and only Date objects will have that slot.
-            function isDate(object) {
-              try {
-                Date.prototype.getDate.call(object);
-                return true;
-              } catch {
-                return false;
-              }
-            }
-
-            async function resolve(object) {
-              if (typeof object === "object" && object !== null) {
-                if (Array.isArray(object)) {
-                  return Promise.all(
-                    object.map(async (item) => resolve(await item)),
-                  );
-                }
-
-                if (isDate(object)) {
-                  return object;
-                }
-
-                const target = {};
-                const promises = Object.entries(object).map(
-                  async ([key, value]) => {
-                    try {
-                      let resolvedValue = await resolve(await value);
-                      return [key, resolvedValue];
-                    } catch (error) {
-                      console.warn(`Error resolving ${key}: `, error);
-                      throw new ExtensionError(String(error));
-                    }
+            let values;
+            if (
+              typeof ExperimentManager.createRecipeTargetingContext ===
+              "function"
+            ) {
+              ({ environment: values } =
+                await ExperimentManager.createRecipeTargetingContext().snapshot(
+                  {
+                    onError: (path, error) =>
+                      console.warn(`Error resolving ${path}: `, error),
                   },
-                );
-                for (const { status, value } of await Promise.allSettled(
-                  promises,
-                )) {
-                  if (status === "fulfilled") {
-                    const [key, resolvedValue] = value;
-                    target[key] = resolvedValue;
-                  }
-                }
-                return target;
-              }
-
-              return object;
+                ));
+            } else {
+              values = await getLegacyClientContextValues();
             }
-
-            const environment = await resolve(ASRouterTargeting.Environment);
-            const localContext = await resolve(
-              ExperimentManager.createTargetingContext(),
-            );
-
-            const values = {
-              ...environment,
-              ...localContext,
-              // This code is based on the implementation from:
-              // https://searchfox.org/mozilla-central/source/toolkit/components/messaging-system/targeting/Targeting.sys.mjs#31-64
-              // We are unable to use it directly because it is not exported.
-              version: AppConstants.MOZ_APP_VERSION_DISPLAY,
-              channel:
-                TelemetryEnvironment.currentEnvironment.settings.update.channel,
-              platform: AppConstants.platform,
-              os: ClientEnvironmentBase.os,
-            };
 
             return {
               attrs: Object.keys(TargetingContextRecorder.ATTRIBUTE_TRANSFORMS),
