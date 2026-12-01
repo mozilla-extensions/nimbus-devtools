@@ -135,6 +135,7 @@ function ContextField<TValue extends FormDataValue>({
           onChange={handleChange}
           className="p-3 grey-border long-text font-monospace"
           placeholder="null"
+          spellCheck={false}
           id={`context.${contextKey}`}
         />
       );
@@ -361,6 +362,7 @@ const JEXLDebuggerPage: FC = () => {
             placeholder="Enter JEXL expression here"
             className="text-input rounded p-3 font-monospace fs-6 grey-border"
             rows={8}
+            spellCheck={false}
           />
           <Button
             onClick={evaluateExpression}
